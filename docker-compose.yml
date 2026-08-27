@@ -1,0 +1,94 @@
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-question_forge}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-question_forge_password}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SQL_DATABASE_URL: mysql+asyncmy://root:${MYSQL_ROOT_PASSWORD:-question_forge_password}@mysql:3306/${MYSQL_DATABASE:-question_forge}
+      REDIS_URL: redis://redis:6379/0
+      CHROMA_PERSIST_DIR: /app/chroma_db
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    volumes:
+      - chroma_data:/app/chroma_db
+      - backend_logs:/app/backend/logs
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+
+  evaluator:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    profiles: ["eval"]
+    env_file:
+      - .env
+    environment:
+      EVAL_USERNAME: ${EVAL_USERNAME:-eval_user}
+      EVAL_PASSWORD: ${EVAL_PASSWORD:-eval_password_123}
+    depends_on:
+      backend:
+        condition: service_healthy
+    volumes:
+      - ./backend/evals/results:/app/backend/evals/results
+    command:
+      - /bin/sh
+      - -c
+      - >
+        python -m backend.evals.run_question_generation_eval
+        --base-url http://backend:8000
+        --username "$$EVAL_USERNAME"
+        --password "$$EVAL_PASSWORD"
+        --register-if-missing
+
+volumes:
+  mysql_data:
+  redis_data:
+  chroma_data:
+  backend_logs:

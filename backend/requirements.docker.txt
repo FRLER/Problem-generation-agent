@@ -1,0 +1,21 @@
+# Runtime dependencies used by the FastAPI application.  This intentionally
+# excludes unrelated packages from the development environment export.
+fastapi==0.135.1
+uvicorn[standard]==0.41.0
+SQLAlchemy==2.0.48
+asyncmy==0.2.11
+cryptography==44.0.3
+redis==5.3.1
+python-dotenv==1.2.2
+python-multipart==0.0.20
+PyJWT==2.10.1
+bcrypt==5.0.0
+
+langchain==1.2.10
+langchain-openai==1.1.10
+langgraph==1.0.10
+openai==2.26.0
+
+llama-index==0.14.18
+llama-index-vector-stores-chroma==0.5.5
+chromadb==1.5.5

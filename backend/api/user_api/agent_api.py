@@ -1,0 +1,241 @@
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+import asyncio
+import json
+from typing import Optional
+
+from backend.agents.memory.long_term_memory import LongTermMemory
+from backend.agents.memory.memory_manager import MemoryManager
+from backend.agents.memory.short_term_memory import ShortTermMemory, MemoryUnit
+from backend.agents.memory.vector_store_manager import VectorStoreManager
+from backend.dao.user_profile_mapper import UserProfileMapper
+from backend.model import AsyncSessionLocal
+
+from backend.api.dependencies import get_current_user
+from backend.model.user import User
+from backend.agents.agent.tools import GraphState
+from backend.agents.agent.react_agent import get_app
+
+
+class TextRequest(BaseModel):
+    # 前端/历史代码可能传 `id` 或 `user_id`，这里都接收以避免 422
+    id: Optional[int] = None
+    user_id: Optional[int] = None
+    session_id: int
+    text: str
+    question_count: int = Field(default=3, ge=1, le=5, description="一次生成的题目数量")
+
+
+agent_router = APIRouter(prefix="/agent", tags=["agent"])
+
+# 对记忆模块的各个类进行实例化
+user_profile_mapper = UserProfileMapper(AsyncSessionLocal)
+short_term_memory = ShortTermMemory(max_memory_size=10)
+long_term_memory = LongTermMemory(user_profile_mapper, short_term_memory)
+VectorStoreManager = VectorStoreManager()
+memory_manager = MemoryManager(long_term_memory, short_term_memory, VectorStoreManager)
+
+
+def _format_memory_context(short_memories: list) -> str:
+    """将最近3轮原始短期记忆格式化为对话上下文字符串，直接拼接不经过LLM"""
+    if not short_memories:
+        return ""
+    recent = short_memories[:3]
+    lines = ["【近期对话记录】"]
+    for mem in reversed(recent):  # 从旧到新展示，保持时序
+        user_mem = mem.get('memory', {}).get('user_memory', '')
+        model_mem = mem.get('memory', {}).get('model_memory', '')
+        if user_mem:
+            lines.append(f"用户：{user_mem}")
+        if model_mem:
+            lines.append(f"助手：{model_mem}")
+    return "\n".join(lines)
+
+
+def _split_stream_text(text: str, chunk_size: int = 24) -> list[str]:
+    """按字符切分最终结果，避免把较长中文题目一次性推到浏览器。"""
+    return [text[index:index + chunk_size] for index in range(0, len(text), chunk_size)]
+
+
+@agent_router.post('/analyse')
+async def analyse(request: TextRequest, token: str = None, user: User = Depends(get_current_user)) -> dict:
+    if user:
+        # 用户身份由已验证的 JWT 决定，不能由客户端提交的 ID 决定。
+        user_id = user.id
+        session_id = request.session_id
+        text = request.text
+
+        # 获取近3轮短期记忆，格式化后拼接到 user_input 头部
+        memory_data = await memory_manager.get_memory_for_planner(user_id, session_id)
+        short_memories = memory_data.get('short_memory', [])
+        memory_context = _format_memory_context(short_memories)
+
+        if memory_context:
+            user_input = f"{memory_context}\n\n【当前问题】\n{text}"
+        else:
+            user_input = text
+
+        state: GraphState = {
+            'user_input': user_input,
+            'user_id': user_id,
+            'session_id': session_id,
+            'question_count': request.question_count,
+            'thought': '',
+            'action': '',
+            'action_args': {},
+            'messages': [],
+            'round': 0,
+            'final_result': ''
+        }
+
+        app = get_app()
+        result = await app.ainvoke(state)
+
+        # 写入记忆：保存原始用户文本（不含历史上下文），避免记忆污染
+        memory_unit = MemoryUnit(text, result.get('final_result', ''))
+        await memory_manager.add_memory(user_id, session_id, memory_unit)
+
+        return {
+            'code': 200,
+            'msg': 'success',
+            'data': result
+        }
+    else:
+        return {
+            'code': 401,
+            'msg': '未授权',
+            'data': None
+        }
+
+
+async def _stream_generator(text: str, user_id: int, session_id: int, question_count: int):
+    """
+    流式执行 ReAct 图，按 SSE 格式逐步推送：
+    - thinking：LLM 决定调用哪个 tool
+    - observation：tool 执行结果
+    - result：最终回答
+    """
+    memory_data = await memory_manager.get_memory_for_planner(user_id, session_id)
+    short_memories = memory_data.get('short_memory', [])
+    memory_context = _format_memory_context(short_memories)
+
+    if memory_context:
+        user_input = f"{memory_context}\n\n【当前问题】\n{text}"
+    else:
+        user_input = text
+
+    state: GraphState = {
+        'user_input': user_input,
+        'user_id': user_id,
+        'session_id': session_id,
+        'question_count': question_count,
+        'thought': '',
+        'action': '',
+        'action_args': {},
+        'messages': [],
+        'round': 0,
+        'final_result': ''
+    }
+
+    app = get_app()
+    final_result = ''
+
+    async for mode, chunk in app.astream(state, stream_mode=["updates", "custom"]):
+        # custom 事件在 Agent 发起模型调用前立即到达，用于更新用户界面的当前状态。
+        if mode == "custom":
+            payload = json.dumps(chunk, ensure_ascii=False)
+            yield f"data: {payload}\n\n"
+            continue
+
+        # 多智能体题目生成链路的节点事件。
+        if 'supervisor' in chunk:
+            continue
+
+        elif 'question_generator' in chunk:
+            continue
+
+        elif 'revise_question' in chunk:
+            continue
+
+        elif 'reviewer' in chunk:
+            continue
+
+        elif 'finalize_question' in chunk:
+            update = chunk['finalize_question']
+            final_result = update.get('final_result', '')
+            # 最终题目以分段事件推送，浏览器会一边接收一边渲染。
+            for text_chunk in _split_stream_text(final_result):
+                payload = json.dumps({'type': 'final_chunk', 'content': text_chunk}, ensure_ascii=False)
+                yield f"data: {payload}\n\n"
+                await asyncio.sleep(0)
+            payload = json.dumps(
+                {
+                    'type': 'result',
+                    'content': final_result,
+                    'question_set': update.get('question_set'),
+                },
+                ensure_ascii=False
+            )
+            yield f"data: {payload}\n\n"
+
+        # react_think 节点更新：推送思考过程或最终结果
+        elif 'react_think' in chunk:
+            update = chunk['react_think']
+            action = update.get('action')
+            thought = update.get('thought', '')
+            fr = update.get('final_result', '')
+
+            if action:
+                payload = json.dumps(
+                    {'type': 'thinking', 'action': action, 'thought': thought},
+                    ensure_ascii=False
+                )
+                yield f"data: {payload}\n\n"
+
+            if fr:
+                final_result = fr
+                payload = json.dumps({'type': 'result', 'content': fr}, ensure_ascii=False)
+                yield f"data: {payload}\n\n"
+
+        # execute_tool 节点更新：推送 tool 执行结果
+        elif 'execute_tool' in chunk:
+            update = chunk['execute_tool']
+            messages = update.get('messages', [])
+            if messages:
+                last_msg = messages[-1]
+                obs = last_msg.content
+                if last_msg.tool_call_id.startswith("load_skill_tool_"):
+                    payload = json.dumps(
+                        {'type': 'skill_loaded', 'content': obs},
+                        ensure_ascii=False
+                    )
+                else:
+                    payload = json.dumps({'type': 'observation', 'content': obs}, ensure_ascii=False)
+                yield f"data: {payload}\n\n"
+
+    # 流结束后写入记忆
+    if final_result:
+        memory_unit = MemoryUnit(text, final_result)
+        await memory_manager.add_memory(user_id, session_id, memory_unit)
+
+    yield "data: [DONE]\n\n"
+
+
+@agent_router.post('/analyse/stream')
+async def analyse_stream(
+    request: TextRequest,
+    user: User = Depends(get_current_user)
+):
+    # 用户身份由已验证的 JWT 决定，不能由客户端提交的 ID 决定。
+    user_id = user.id
+
+    return StreamingResponse(
+        _stream_generator(request.text, user_id, request.session_id, request.question_count),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        }
+    )

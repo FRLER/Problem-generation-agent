@@ -1,0 +1,14 @@
+.git
+.idea
+.pytest_cache
+**/.venv
+**/venv
+**/__pycache__
+**/*.py[cod]
+**/node_modules
+**/dist
+backend/logs
+chroma_db
+.env
+*.env
+!/.env.example
